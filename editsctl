@@ -1,0 +1,477 @@
+#!/usr/bin/env python3
+"""editsctl — CLI for Instagram Edits for Mac's local MCP automation server.
+
+Edits for Mac (bundle com.burbn.basel.mac) ships a first-party MCP server:
+Settings -> Automation -> Enable Automation Server. It listens on
+http://127.0.0.1:19501/mcp, bearer-token protected, loopback only.
+There are no public docs: the live tool list + getCapabilities are the manual.
+The tool list follows the app screen (35 tools on Home, 293 in the editor, live-verified on Edits 460.0.0).
+
+Token: read from $EDITS_TOKEN, else ~/.config/edits-control/token (0600).
+The token is never printed, logged, or accepted as a CLI argument.
+
+Exit codes (climaker/press convention): 0 ok, 2 usage, 3 not-found
+(app/server unreachable), 4 auth (token missing/rejected), 5 API/tool error.
+
+Commands:
+  doctor                 app installed? server up? token present? screen?
+  status                 appState (screen only, trimmed)
+  tools [--names]        live tool list for the current screen
+  capabilities           getCapabilities (conventions, catalogs, recipes)
+  projects               list projects (Home screen)
+  new-project [name]     create + open a project
+  open-project <id|name> open an existing project
+  stage <file> [...]     copy media into ~/Movies/edits-stage/ (sandbox-safe)
+  import <file> [...]    stage + addMedia each file to the open project
+  export <out.mp4>       setExportSettings (1080x1920 SDR) + export + poll
+  call <tool> [--args JSON]   escape hatch: any live tool, verbatim args
+
+Global flags: --json (default when piped), --url URL (default
+http://127.0.0.1:19501/mcp, or $EDITS_MCP_URL), --timeout SECS.
+"""
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+DEFAULT_URL = os.environ.get("EDITS_MCP_URL", "http://127.0.0.1:19501/mcp")
+TOKEN_FILE = Path.home() / ".config" / "edits-control" / "token"
+APP_PATHS = [Path("/Applications/Edits.app"), Path.home() / "Applications" / "Edits.app"]
+STAGE_DIR = Path.home() / "Movies" / "edits-stage"
+
+EXIT_OK, EXIT_USAGE, EXIT_NOTFOUND, EXIT_AUTH, EXIT_API = 0, 2, 3, 4, 5
+
+
+def load_token():
+    tok = os.environ.get("EDITS_TOKEN", "").strip()
+    if tok:
+        return tok, "env:EDITS_TOKEN"
+    if TOKEN_FILE.is_file():
+        tok = TOKEN_FILE.read_text().strip()
+        if tok:
+            return tok, f"file:{TOKEN_FILE}"
+    return None, None
+
+
+class McpError(Exception):
+    def __init__(self, msg, code=EXIT_API):
+        super().__init__(msg)
+        self.code = code
+
+
+class McpClient:
+    """Minimal streamable-HTTP MCP client (JSON-RPC 2.0, stdlib only)."""
+
+    def __init__(self, url, token, timeout=30):
+        self.url = url
+        self.token = token
+        self.timeout = timeout
+        self.session_id = None
+        self._id = 0
+        self.server_info = None
+
+    def _post(self, payload):
+        body = json.dumps(payload).encode()
+        req = urllib.request.Request(self.url, data=body, method="POST")
+        req.add_header("Content-Type", "application/json")
+        req.add_header("Accept", "application/json, text/event-stream")
+        if self.token:
+            req.add_header("Authorization", f"Bearer {self.token}")
+        if self.session_id:
+            req.add_header("Mcp-Session-Id", self.session_id)
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                sid = resp.headers.get("Mcp-Session-Id")
+                if sid:
+                    self.session_id = sid
+                raw = resp.read().decode("utf-8", "replace")
+                ctype = resp.headers.get("Content-Type", "")
+        except urllib.error.HTTPError as e:
+            detail = e.read().decode("utf-8", "replace")[:300]
+            if e.code in (401, 403):
+                raise McpError(
+                    f"auth rejected (HTTP {e.code}). Token wrong/stale? "
+                    "Re-copy it from Edits Settings -> Automation. "
+                    f"Server said: {detail}", EXIT_AUTH)
+            raise McpError(f"HTTP {e.code} from {self.url}: {detail}", EXIT_API)
+        except (urllib.error.URLError, ConnectionError, TimeoutError) as e:
+            raise McpError(
+                f"cannot reach Edits MCP server at {self.url} ({e}). "
+                "Is Edits for Mac installed, running, and Settings -> "
+                "Automation -> Enable Automation Server turned on?",
+                EXIT_NOTFOUND)
+        return self._parse(raw, ctype)
+
+    @staticmethod
+    def _parse(raw, ctype):
+        raw = raw.strip()
+        if not raw:
+            return None
+        if "text/event-stream" in ctype or raw.startswith("event:") or "\ndata:" in raw:
+            # SSE: take the last data: line that parses as JSON-RPC.
+            result = None
+            for line in raw.splitlines():
+                line = line.strip()
+                if line.startswith("data:"):
+                    try:
+                        result = json.loads(line[5:].strip())
+                    except json.JSONDecodeError:
+                        pass
+            if result is None:
+                raise McpError(f"unparseable SSE response: {raw[:300]}", EXIT_API)
+            return result
+        try:
+            return json.loads(raw)
+        except json.JSONDecodeError:
+            raise McpError(f"unparseable response: {raw[:300]}", EXIT_API)
+
+    def _rpc(self, method, params=None, notify=False):
+        payload = {"jsonrpc": "2.0", "method": method}
+        if params is not None:
+            payload["params"] = params
+        if not notify:
+            self._id += 1
+            payload["id"] = self._id
+        resp = self._post(payload)
+        if notify:
+            return None
+        if resp is None:
+            raise McpError(f"empty response to {method}", EXIT_API)
+        if "error" in resp:
+            err = resp["error"]
+            raise McpError(f"{method} error {err.get('code')}: {err.get('message')}",
+                           EXIT_API)
+        return resp.get("result")
+
+    def initialize(self):
+        result = self._rpc("initialize", {
+            "protocolVersion": "2025-03-26",
+            "capabilities": {},
+            "clientInfo": {"name": "editsctl", "version": "1.0.0"},
+        })
+        self.server_info = (result or {}).get("serverInfo")
+        self._rpc("notifications/initialized", {}, notify=True)
+        return result
+
+    def list_tools(self):
+        tools, cursor = [], None
+        while True:
+            params = {"cursor": cursor} if cursor else {}
+            result = self._rpc("tools/list", params) or {}
+            tools.extend(result.get("tools", []))
+            cursor = result.get("nextCursor")
+            if not cursor:
+                return tools
+
+    def call(self, tool, args=None):
+        result = self._rpc("tools/call", {"name": tool, "arguments": args or {}})
+        if result is None:
+            return None
+        if result.get("isError"):
+            raise McpError(f"tool {tool} failed: {extract_text(result)[:500]}",
+                           EXIT_API)
+        return result
+
+
+def extract_text(result):
+    """Flatten an MCP tool result to text (structuredContent wins)."""
+    if result is None:
+        return ""
+    if isinstance(result, dict) and result.get("structuredContent") is not None:
+        return json.dumps(result["structuredContent"], indent=2)
+    parts = []
+    for item in (result.get("content") or []) if isinstance(result, dict) else []:
+        if isinstance(item, dict) and item.get("type") == "text":
+            parts.append(item.get("text", ""))
+        else:
+            parts.append(json.dumps(item))
+    return "\n".join(parts)
+
+
+def maybe_json(text):
+    try:
+        return json.loads(text)
+    except (json.JSONDecodeError, TypeError):
+        return None
+
+
+def emit(data, as_json, human=None):
+    if as_json:
+        print(json.dumps(data, indent=2, default=str))
+    elif human is not None:
+        print(human)
+    elif isinstance(data, str):
+        print(data)
+    else:
+        print(json.dumps(data, indent=2, default=str))
+
+
+def app_version(app_path):
+    plist = app_path / "Contents" / "Info.plist"
+    try:
+        out = subprocess.run(
+            ["defaults", "read", str(plist.with_suffix("")), "CFBundleShortVersionString"],
+            capture_output=True, text=True, timeout=10)
+        return out.stdout.strip() or None
+    except Exception:
+        return None
+
+
+def cmd_doctor(args):
+    token, token_src = load_token()
+    app = next((p for p in APP_PATHS if p.exists()), None)
+    report = {
+        "app_installed": bool(app),
+        "app_path": str(app) if app else None,
+        "app_version": app_version(app) if app else None,
+        "server_url": args.url,
+        "token_present": bool(token),
+        "token_source": token_src,
+        "server_reachable": False,
+        "screen": None,
+        "tool_count": None,
+        "server_info": None,
+        "next_step": None,
+    }
+    if not app:
+        report["next_step"] = ("Install Edits for Mac (free, Mac App Store, "
+                               "Apple silicon M1+, macOS 15.1+), sign in with "
+                               "Instagram, then Settings -> Automation -> "
+                               "Enable Automation Server.")
+    elif not token:
+        report["next_step"] = (f"Enable the automation server in Edits and save "
+                               f"its token to {TOKEN_FILE} (chmod 600) or "
+                               f"$EDITS_TOKEN. Never paste it in chat.")
+    client = McpClient(args.url, token, timeout=args.timeout)
+    try:
+        client.initialize()
+        report["server_reachable"] = True
+        report["server_info"] = client.server_info
+        tools = client.list_tools()
+        report["tool_count"] = len(tools)
+        names = {t.get("name") for t in tools}
+        if "appState" in names:
+            state = maybe_json(extract_text(client.call("appState")))
+            if isinstance(state, dict):
+                report["screen"] = state.get("screen")
+        if report["screen"] is None:
+            # Tool-count heuristic: ~35 home, ~293 editor (Edits 460.0.0).
+            report["screen"] = "editor" if len(tools) > 100 else "home"
+        if not report["next_step"]:
+            report["next_step"] = "Ready. editsctl projects / new-project / tools."
+    except McpError as e:
+        report["server_error"] = str(e)
+        if app and token and not report["next_step"]:
+            report["next_step"] = ("Open Edits and turn on Settings -> "
+                                   "Automation -> Enable Automation Server.")
+    human = "\n".join([
+        f"Edits.app: {'installed ' + str(report['app_path']) + ' v' + str(report['app_version']) if app else 'NOT installed'}",
+        f"Server:    {args.url} -> {'reachable' if report['server_reachable'] else 'unreachable'}"
+        + (f", screen={report['screen']}, tools={report['tool_count']}" if report["server_reachable"] else ""),
+        f"Token:     {'present (' + str(token_src) + ')' if token else 'MISSING'}",
+        f"Next:      {report['next_step']}",
+    ])
+    emit(report, args.json, human)
+    return EXIT_OK if report["server_reachable"] else EXIT_NOTFOUND
+
+
+def connected(args):
+    token, _ = load_token()
+    client = McpClient(args.url, token, timeout=args.timeout)
+    client.initialize()
+    return client
+
+
+def cmd_status(args):
+    client = connected(args)
+    result = client.call("appState")
+    state = maybe_json(extract_text(result))
+    if isinstance(state, dict):
+        trimmed = {k: state[k] for k in ("screen", "projectId", "projectName")
+                   if k in state}
+        emit(trimmed or state, args.json,
+             f"screen: {state.get('screen', 'unknown')}")
+    else:
+        emit(extract_text(result), args.json)
+    return EXIT_OK
+
+
+def cmd_tools(args):
+    client = connected(args)
+    tools = client.list_tools()
+    if args.names:
+        names = sorted(t.get("name", "?") for t in tools)
+        emit({"count": len(names), "tools": names}, args.json, "\n".join(names))
+    else:
+        emit({"count": len(tools), "tools": tools}, args.json,
+             "\n".join(f"{t.get('name')}: {(t.get('description') or '')[:100]}"
+                       for t in tools))
+    return EXIT_OK
+
+
+def simple_call(tool, tool_args=None):
+    def run(args):
+        client = connected(args)
+        result = client.call(tool, tool_args(args) if callable(tool_args) else tool_args)
+        text = extract_text(result)
+        parsed = maybe_json(text)
+        emit(parsed if parsed is not None else text, args.json, text)
+        return EXIT_OK
+    return run
+
+
+def stage_files(files):
+    STAGE_DIR.mkdir(parents=True, exist_ok=True)
+    staged = []
+    for f in files:
+        src = Path(f).expanduser()
+        if not src.is_file():
+            raise McpError(f"no such file: {src}", EXIT_NOTFOUND)
+        dst = STAGE_DIR / src.name
+        if src.resolve() != dst.resolve():
+            shutil.copy2(src, dst)
+        staged.append(str(dst))
+    return staged
+
+
+def cmd_stage(args):
+    staged = stage_files(args.files)
+    emit({"staged": staged}, args.json, "\n".join(staged))
+    return EXIT_OK
+
+
+def cmd_new_project(args):
+    # Live-verified 2026-12-31 (Edits 460.0.0): newProject takes NO
+    # arguments; passing {"name": ...} errors "Unknown option '--name'".
+    # Create unnamed, then renameProject with the returned id.
+    client = connected(args)
+    result = client.call("newProject", {})
+    text = extract_text(result)
+    parsed = maybe_json(text)
+    if args.name and isinstance(parsed, dict) and parsed.get("id"):
+        client.call("renameProject", {"id": parsed["id"], "name": args.name})
+        parsed["name"] = args.name
+    emit(parsed if parsed is not None else text, args.json, text)
+    return EXIT_OK
+
+
+def cmd_import(args):
+    staged = stage_files(args.files)
+    client = connected(args)
+    results = []
+    for path in staged:
+        result = client.call("addMedia", {"path": path})
+        results.append({"path": path, "result": extract_text(result)[:500]})
+    emit({"imported": results}, args.json,
+         "\n".join(f"imported {r['path']}" for r in results))
+    return EXIT_OK
+
+
+def cmd_export(args):
+    out = Path(args.out).expanduser()
+    # Sandbox: export under ~/Movies, then the caller moves it out.
+    movies = Path.home() / "Movies"
+    if movies not in out.resolve().parents and out.resolve().parent != movies:
+        out = movies / out.name
+    out.parent.mkdir(parents=True, exist_ok=True)
+    client = connected(args)
+    # All three of resolutionType/aspectRatio/quality are required or the
+    # export silently never starts (community-verified trap, Edits 454).
+    client.call("setExportSettings", {
+        "dynamicRange": "SDR",
+        "resolution": args.resolution,
+        "resolutionType": "HD",
+        "aspectRatio": args.aspect,
+        "quality": "High",
+        "frameRate": args.fps,
+    })
+    client.call("export", {"path": str(out)})
+    deadline = time.time() + args.wait
+    status = None
+    while time.time() < deadline:
+        status = extract_text(client.call("exportStatus"))
+        low = status.lower()
+        if any(w in low for w in ("complete", "done", "finished", "success")):
+            break
+        if any(w in low for w in ("error", "fail", "cancel")):
+            raise McpError(f"export failed: {status[:500]}", EXIT_API)
+        time.sleep(2)
+    exists = out.is_file() and out.stat().st_size > 0
+    report = {"export_path": str(out), "file_present": exists,
+              "bytes": out.stat().st_size if exists else 0,
+              "last_status": status}
+    emit(report, args.json,
+         f"export: {out} ({report['bytes']} bytes, present={exists})")
+    return EXIT_OK if exists else EXIT_API
+
+
+def cmd_call(args):
+    tool_args = {}
+    if args.args:
+        try:
+            tool_args = json.loads(args.args)
+        except json.JSONDecodeError as e:
+            raise McpError(f"--args is not valid JSON: {e}", EXIT_USAGE)
+    client = connected(args)
+    result = client.call(args.tool, tool_args)
+    text = extract_text(result)
+    parsed = maybe_json(text)
+    emit(parsed if parsed is not None else text, args.json, text)
+    return EXIT_OK
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(prog="editsctl", description=__doc__.splitlines()[0])
+    p.add_argument("--json", action="store_true", help="JSON output (default when piped)")
+    p.add_argument("--url", default=DEFAULT_URL)
+    p.add_argument("--timeout", type=float, default=30)
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("doctor").set_defaults(fn=cmd_doctor)
+    sub.add_parser("status").set_defaults(fn=cmd_status)
+    t = sub.add_parser("tools"); t.add_argument("--names", action="store_true")
+    t.set_defaults(fn=cmd_tools)
+    sub.add_parser("capabilities").set_defaults(fn=simple_call("getCapabilities"))
+    sub.add_parser("projects").set_defaults(fn=simple_call("projects"))
+    n = sub.add_parser("new-project"); n.add_argument("name", nargs="?")
+    n.set_defaults(fn=cmd_new_project)
+    o = sub.add_parser("open-project"); o.add_argument("id_or_name")
+    # Live schema: openProject accepts {id} or {name}; ids are UUIDs.
+    o.set_defaults(fn=simple_call(
+        "openProject",
+        lambda a: {"id": a.id_or_name}
+        if len(a.id_or_name) == 36 and a.id_or_name.count("-") == 4
+        else {"name": a.id_or_name}))
+    s = sub.add_parser("stage"); s.add_argument("files", nargs="+")
+    s.set_defaults(fn=cmd_stage)
+    i = sub.add_parser("import"); i.add_argument("files", nargs="+")
+    i.set_defaults(fn=cmd_import)
+    e = sub.add_parser("export"); e.add_argument("out")
+    e.add_argument("--resolution", default="1080x1920")
+    e.add_argument("--aspect", default="nineBySixteen")
+    e.add_argument("--fps", type=int, default=30)
+    e.add_argument("--wait", type=float, default=600)
+    e.set_defaults(fn=cmd_export)
+    c = sub.add_parser("call"); c.add_argument("tool")
+    c.add_argument("--args", help="JSON object of tool arguments")
+    c.set_defaults(fn=cmd_call)
+
+    args = p.parse_args(argv)
+    if not sys.stdout.isatty():
+        args.json = True
+    try:
+        return args.fn(args)
+    except McpError as e:
+        print(json.dumps({"error": str(e)}) if args.json else f"error: {e}",
+              file=sys.stderr)
+        return e.code
+
+
+if __name__ == "__main__":
+    sys.exit(main())
