@@ -83,3 +83,16 @@ executed):
 - Text boxes can wrap unexpectedly until `boxWidth` is set; fonts are
   limited to what's installed.
 - Automation exports may exclude licensed music.
+
+
+## Version history note (2026-12-31)
+
+Edits for Mac launched 5 Nov 2026 with the automation server already in
+the launch build; Meta's official documentation remains roughly one
+sentence in the launch post. Editor tool counts grew across Nov–Dec 2026
+builds (~274 → ~280 → 293 live-verified on Edits 460.0.0), so treat any
+fixed count as version-scoped and read the live list (`editsctl tools`)
+as the source of truth. A 2026-12-31 census found 40 public GitHub
+projects building on this server — bridges, plugins, skills, and helper
+scripts; editsctl is the first standalone general-purpose CLI invoking
+the editor tools directly, within that searched scope.
